@@ -2,12 +2,20 @@ import SwiftUI
 
 @main
 struct LoupeApp: App {
-    @State private var model = AppModel()
+    @State private var model: AppModel
+    @State private var mcp: MCPServer
+
+    init() {
+        let model = AppModel()
+        _model = State(initialValue: model)
+        _mcp = State(initialValue: MCPServer(model: model))
+    }
 
     var body: some Scene {
         Window("Loupe", id: "main") {
             ContentView()
                 .environment(model)
+                .environment(mcp)
                 .frame(minWidth: 760, minHeight: 420)
         }
         .windowToolbarStyle(.unified)

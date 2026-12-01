@@ -32,6 +32,7 @@ final class AppModel {
     private(set) var activeMode: VideoMode?
     private(set) var stats = StreamStats()
     private(set) var recordingStarted: Date?
+    private(set) var recordingURL: URL?
     private(set) var isAutofocusing = false
     private(set) var flashID = 0
     var toast: Toast?
@@ -66,6 +67,8 @@ final class AppModel {
     private var pendingWrites: [WriteKey: Int] = [:]
     private var writesInFlight: Set<WriteKey> = []
     private var observers: [NSObjectProtocol] = []
+    private var recordingStartWaiters: [CheckedContinuation<URL, Error>] = []
+    private var recordingWaiters: [CheckedContinuation<URL, Error>] = []
 
     private enum WriteKey: Hashable {
         case direct(DirectSetting)
@@ -74,6 +77,7 @@ final class AppModel {
 
     init() {
         engine.onStats = { [weak self] in self?.stats = $0 }
+        engine.onRecordingStarted = { [weak self] url in self?.recordingDidStart(url: url) }
         engine.onRecordingFinished = { [weak self] url, error in self?.recordingFinished(url: url, error: error) }
         let center = NotificationCenter.default
         for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
@@ -125,16 +129,21 @@ final class AppModel {
     }
 
     func select(mode: VideoMode) {
-        guard let uniqueID = microscope?.captureUniqueID, mode != activeMode, !isRecording else { return }
-        defaults.set(mode.id, forKey: "videoMode")
+        guard mode != activeMode, !isRecording else { return }
         Task {
-            do {
-                try await engine.start(uniqueID: uniqueID, mode: mode)
-                activeMode = mode
-            } catch {
-                show(error)
-            }
+            do { try await switchMode(to: mode) } catch { show(error) }
         }
+    }
+
+    func switchMode(to mode: VideoMode) async throws {
+        guard let uniqueID = microscope?.captureUniqueID, connection == .connected else {
+            throw DeviceError("No microscope is connected")
+        }
+        guard !isRecording else { throw DeviceError("Stop recording before changing the resolution") }
+        guard mode != activeMode else { return }
+        defaults.set(mode.id, forKey: "videoMode")
+        try await engine.start(uniqueID: uniqueID, mode: mode)
+        activeMode = mode
     }
 
     // MARK: Direct controls
@@ -146,11 +155,45 @@ final class AppModel {
             return
         }
         do {
-            let states = try await usb.controls(camera)
-            controls = Dictionary(uniqueKeysWithValues: states.map { ($0.setting, $0) })
-            controlsError = nil
+            try await loadControls(camera)
         } catch {
             controlsError = error.localizedDescription
+        }
+    }
+
+    private func loadControls(_ camera: MicroscopeInfo) async throws {
+        let states = try await usb.controls(camera)
+        controls = Dictionary(uniqueKeysWithValues: states.map { ($0.setting, $0) })
+        controlsError = nil
+    }
+
+    /// The connected microscope, if its controls are known.
+    func controllableCamera() throws -> MicroscopeInfo {
+        guard let camera = microscope else { throw DeviceError("No microscope is connected") }
+        guard camera.knownControlProfile else {
+            throw DeviceError("Unverified firmware \(camera.firmwareString): controls are disabled")
+        }
+        return camera
+    }
+
+    /// Read every direct and readable private setting from the camera.
+    func reloadFromCamera() async throws {
+        let camera = try controllableCamera()
+        try await loadControls(camera)
+        try await loadPrivateValuesFromCamera(camera)
+    }
+
+    /// Write one direct setting and wait for the camera to confirm it.
+    func write(_ setting: DirectSetting, _ value: Int) async throws -> ControlState {
+        let camera = try controllableCamera()
+        pendingWrites[.direct(setting)] = nil
+        do {
+            let state = try await usb.set(setting, value, on: camera)
+            controls[setting] = state
+            return state
+        } catch {
+            await refreshControls()
+            throw error
         }
     }
 
@@ -170,17 +213,29 @@ final class AppModel {
     }
 
     func reset(_ settings: [DirectSetting]) {
-        guard let camera = microscope else { return }
         let writable = settings.filter { controls[$0]?.writable == true }
-        guard !writable.isEmpty else { return }
+        guard microscope != nil, !writable.isEmpty else { return }
         Task {
-            do {
-                for setting in writable { controls[setting] = try await usb.reset(setting, on: camera) }
-            } catch {
-                show(error)
-                await refreshControls()
-            }
+            do { _ = try await resetNow(writable) } catch { show(error) }
         }
+    }
+
+    /// Reset direct settings to the camera's GET_DEF values.
+    func resetNow(_ settings: [DirectSetting]) async throws -> [ControlState] {
+        let camera = try controllableCamera()
+        var states: [ControlState] = []
+        do {
+            for setting in settings {
+                pendingWrites[.direct(setting)] = nil
+                let state = try await usb.reset(setting, on: camera)
+                controls[setting] = state
+                states.append(state)
+            }
+        } catch {
+            await refreshControls()
+            throw error
+        }
+        return states
     }
 
     // MARK: Private controls
@@ -203,55 +258,84 @@ final class AppModel {
     }
 
     func resetPrivate(_ settings: [PrivateSetting]) {
-        guard let camera = microscope else { return }
         let changes = settings.compactMap { setting in setting.recordedDefault.map { (setting, $0) } }
-        guard !changes.isEmpty else { return }
+        guard microscope != nil, !changes.isEmpty else { return }
         Task {
-            do {
-                try await usb.set(changes, on: camera)
-                for (setting, value) in changes { privateValues[setting] = value }
-                savePrivateValues()
-                if settings.contains(.autoExposure) { await refreshControls() }
-            } catch {
-                show(error)
-            }
+            do { _ = try await write(changes) } catch { show(error) }
+        }
+    }
+
+    /// Write private settings, then read back the ones the camera reports.
+    /// Returns the values read back.
+    @discardableResult
+    func write(_ changes: [(PrivateSetting, Int)]) async throws -> [PrivateSetting: Int] {
+        let camera = try controllableCamera()
+        for (setting, _) in changes { pendingWrites[.privateSetting(setting)] = nil }
+        try await usb.set(changes, on: camera)
+        for (setting, value) in changes { privateValues[setting] = value }
+        savePrivateValues()
+        let readable = changes.map(\.0).filter(PrivateSetting.readable.contains)
+        let readBack = readable.isEmpty ? [:] : try await usb.read(readable, on: camera)
+        privateValues.merge(readBack) { $1 }
+        savePrivateValues()
+        await refreshAfterWriting(changes.map(\.0))
+        return readBack
+    }
+
+    /// Auto exposure and white balance modes change direct controls.
+    private func refreshAfterWriting(_ settings: [PrivateSetting]) async {
+        if settings.contains(.wbMode) {
+            // Auto and ROI set new gains; show them once the camera has measured.
+            try? await Task.sleep(for: .seconds(1.5))
+            await refreshControls()
+        } else if settings.contains(.autoExposure) {
+            await refreshControls()
         }
     }
 
     func autofocusOnce() {
-        runFocusCommand { try await self.usb.autofocusOnce($0) }
+        Task {
+            do { _ = try await runAutofocus() } catch { show(error) }
+        }
     }
 
     func resetFocusToCMount() {
-        runFocusCommand { try await self.usb.resetFocusToCMount($0) }
+        Task {
+            do { _ = try await runFocusReset() } catch { show(error) }
+        }
+    }
+
+    /// One Push AF, followed until the sensor settles. Returns the final focus.
+    func runAutofocus() async throws -> Int {
+        try await runFocusCommand { try await self.usb.autofocusOnce($0) }
+    }
+
+    /// Conjugate calibration, back to the C-mount position. Returns the final focus.
+    func runFocusReset() async throws -> Int {
+        try await runFocusCommand { try await self.usb.resetFocusToCMount($0) }
     }
 
     /// Send a camera-driven focus command, then follow the sensor until it
     /// settles so the slider moves with it.
-    private func runFocusCommand(_ command: @escaping (MicroscopeInfo) async throws -> Void) {
-        guard let camera = microscope, !isAutofocusing else { return }
+    private func runFocusCommand(_ command: (MicroscopeInfo) async throws -> Void) async throws -> Int {
+        let camera = try controllableCamera()
+        guard !isAutofocusing else { throw DeviceError("Focus is already moving") }
         isAutofocusing = true
-        Task {
-            defer { isAutofocusing = false }
-            do {
-                try await command(camera)
-                await followFocus(on: camera)
-            } catch {
-                show(error)
-            }
-        }
+        defer { isAutofocusing = false }
+        try await command(camera)
+        return try await followFocus(on: camera)
     }
 
     /// One Push AF pauses up to about 0.8 s between scan passes, so the
     /// position must hold for longer than that before it counts as settled.
-    private func followFocus(on camera: MicroscopeInfo) async {
+    private func followFocus(on camera: MicroscopeInfo) async throws -> Int {
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(10)
         var last = controls[.focus]?.value
         var settledSince = clock.now
         while clock.now < deadline {
             try? await Task.sleep(for: .milliseconds(120))
-            guard let value = try? await usb.value(.focus, on: camera) else { break }
+            let value = try await usb.value(.focus, on: camera)
             if value != last {
                 last = value
                 settledSince = clock.now
@@ -260,6 +344,8 @@ final class AppModel {
                 break
             }
         }
+        guard let last else { throw DeviceError("Focus position is unknown") }
+        return last
     }
 
     /// White balance gains follow the camera while WB mode is Auto.
@@ -269,12 +355,16 @@ final class AppModel {
     func readPrivateValues() async {
         guard let camera = microscope, camera.knownControlProfile else { return }
         do {
-            let values = try await usb.read(PrivateSetting.readable, on: camera)
-            privateValues.merge(values) { $1 }
-            savePrivateValues()
+            try await loadPrivateValuesFromCamera(camera)
         } catch {
             show(error)
         }
+    }
+
+    private func loadPrivateValuesFromCamera(_ camera: MicroscopeInfo) async throws {
+        let values = try await usb.read(PrivateSetting.readable, on: camera)
+        privateValues.merge(values) { $1 }
+        savePrivateValues()
     }
 
     private var privateKey: String? {
@@ -318,12 +408,7 @@ final class AppModel {
                     if pendingWrites[key] == nil { controls[setting] = state }
                 case .privateSetting(let setting):
                     try await usb.set([(setting, value)], on: camera)
-                    if setting == .autoExposure { await refreshControls() }
-                    if setting == .wbMode, pendingWrites[key] == nil {
-                        // Auto and ROI set new gains; show them once the camera has measured.
-                        try? await Task.sleep(for: .seconds(1.5))
-                        await refreshControls()
-                    }
+                    if pendingWrites[key] == nil { await refreshAfterWriting([setting]) }
                 }
             } catch {
                 show(error)
@@ -351,17 +436,35 @@ final class AppModel {
 
     func snap() {
         guard connection == .connected else { return }
-        flashID += 1
-        let format = snapFormat
         Task {
             do {
-                let url = try newCaptureURL(extension: format.type.preferredFilenameExtension ?? format.rawValue)
-                try await engine.snap(to: url, format: format)
+                let url = try await snapNow()
                 toast = Toast(message: "Saved \(url.lastPathComponent)", url: url)
             } catch {
                 show(error)
             }
         }
+    }
+
+    /// Save the next frame in the chosen snap format. Returns the file.
+    func snapNow() async throws -> URL {
+        try await save(try await grabFrame())
+    }
+
+    /// Write a frame to the capture folder in the chosen snap format.
+    func save(_ image: CGImage) async throws -> URL {
+        let format = snapFormat
+        let url = try newCaptureURL(extension: format.type.preferredFilenameExtension ?? format.rawValue)
+        try await CaptureEngine.write(image, to: url, format: format)
+        return url
+    }
+
+    /// The next frame at the live resolution, with the viewer's snap flash.
+    func grabFrame() async throws -> CGImage {
+        if case .failed(let message) = connection { throw DeviceError("The camera stream is not running: \(message)") }
+        guard connection == .connected else { throw DeviceError("No microscope is connected") }
+        flashID += 1
+        return try await engine.grab()
     }
 
     func toggleRecording() {
@@ -370,20 +473,80 @@ final class AppModel {
             return
         }
         guard connection == .connected else { return }
-        do {
-            let url = try newCaptureURL(extension: "mov")
-            engine.startRecording(to: url, codec: videoCodec)
-            recordingStarted = .now
-        } catch {
-            show(error)
+        Task {
+            do { _ = try await startRecording() } catch { show(error) }
         }
+    }
+
+    /// Start recording into the capture folder, returning once frames are
+    /// being written (about a second later). Returns the movie's file.
+    func startRecording() async throws -> URL {
+        guard connection == .connected else { throw DeviceError("No microscope is connected") }
+        guard !isRecording else { throw DeviceError("Already recording") }
+        let url = try newCaptureURL(extension: "mov")
+        recordingStarted = .now
+        recordingURL = url
+        Task {
+            try? await Task.sleep(for: .seconds(10))
+            guard recordingURL == url, !recordingStartWaiters.isEmpty else { return }
+            recordingStarted = nil
+            recordingURL = nil
+            let waiters = recordingStartWaiters
+            recordingStartWaiters = []
+            waiters.forEach { $0.resume(throwing: DeviceError("The recording did not start")) }
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            recordingStartWaiters.append(continuation)
+            engine.startRecording(to: url, codec: videoCodec)
+        }
+    }
+
+    private func recordingDidStart(url: URL) {
+        guard url == recordingURL else { return }
+        recordingStarted = .now
+        let waiters = recordingStartWaiters
+        recordingStartWaiters = []
+        waiters.forEach { $0.resume(returning: url) }
+    }
+
+    /// Stop recording and wait for the movie to be written.
+    func stopRecording() async throws -> URL {
+        guard isRecording else { throw DeviceError("Not recording") }
+        let url = recordingURL
+        Task {
+            // AVFoundation reports every finished recording; this only guards
+            // against one that never started.
+            try? await Task.sleep(for: .seconds(15))
+            guard recordingURL == url, !recordingWaiters.isEmpty else { return }
+            recordingStarted = nil
+            recordingURL = nil
+            failRecordingWaiters(DeviceError("The recording did not finish"))
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            recordingWaiters.append(continuation)
+            engine.stopRecording()
+        }
+    }
+
+    private func failRecordingWaiters(_ error: Error) {
+        let waiters = recordingWaiters
+        recordingWaiters = []
+        waiters.forEach { $0.resume(throwing: error) }
     }
 
     private func recordingFinished(url: URL, error: Error?) {
         recordingStarted = nil
+        recordingURL = nil
+        let waiters = recordingWaiters
+        recordingWaiters = []
+        let startWaiters = recordingStartWaiters
+        recordingStartWaiters = []
+        startWaiters.forEach { $0.resume(throwing: error ?? DeviceError("The recording stopped before it started")) }
         if let error {
+            waiters.forEach { $0.resume(throwing: error) }
             show(error)
         } else {
+            waiters.forEach { $0.resume(returning: url) }
             toast = Toast(message: "Saved \(url.lastPathComponent)", url: url)
         }
     }

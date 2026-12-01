@@ -25,7 +25,7 @@ targets:
         CFBundleVersion: "1"
         LSApplicationCategoryType: public.app-category.utilities
         NSCameraUsageDescription: Loupe shows the live image from your ToupTek microscope camera.
-        NSHumanReadableCopyright: MIT License
+        NSHumanReadableCopyright: GNU General Public License v2.0
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.github.hsorbo.loupe

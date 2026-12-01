@@ -49,6 +49,19 @@ nonisolated struct Frame: @unchecked Sendable {
     let buffer: CVPixelBuffer
 }
 
+/// Resumes a frame continuation once: with the frame, or on timeout.
+nonisolated private final class FrameWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    var continuation: CheckedContinuation<Frame, Error>?
+
+    func resume(with result: Result<Frame, Error>) {
+        lock.withLock {
+            defer { continuation = nil }
+            return continuation
+        }?.resume(with: result)
+    }
+}
+
 /// Owns the AVCaptureSession. All session and device configuration happens
 /// on `sessionQueue`; sample buffers arrive on `frameQueue`.
 nonisolated final class CaptureEngine: NSObject, @unchecked Sendable {
@@ -73,6 +86,8 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable {
 
     /// Called on the main actor about once per second while streaming.
     var onStats: (@MainActor (StreamStats) -> Void)?
+    /// Called on the main actor when the first frames of a recording are written.
+    var onRecordingStarted: (@MainActor (URL) -> Void)?
     /// Called on the main actor when a recording finishes.
     var onRecordingFinished: (@MainActor (URL, Error?) -> Void)?
 
@@ -197,25 +212,62 @@ nonisolated final class CaptureEngine: NSObject, @unchecked Sendable {
 
     // MARK: Snap
 
-    /// Encode the next delivered frame at the live resolution.
-    func snap(to url: URL, format: SnapFormat) async throws {
-        let frame: Frame = await withCheckedContinuation { continuation in
-            snapLock.withLock {
-                pendingSnaps.append { continuation.resume(returning: $0) }
+    /// The next delivered frame at the live resolution.
+    @concurrent func grab(timeout: Duration = .seconds(5)) async throws -> CGImage {
+        let waiter = FrameWaiter()
+        let frame = try await withCheckedThrowingContinuation { continuation in
+            waiter.continuation = continuation
+            snapLock.withLock { pendingSnaps.append { waiter.resume(with: .success($0)) } }
+            Task {
+                try? await Task.sleep(for: timeout)
+                waiter.resume(with: .failure(DeviceError("The camera delivered no frame")))
             }
         }
         let image = CIImage(cvPixelBuffer: frame.buffer)
         guard let cgImage = ciContext.createCGImage(image, from: image.extent) else {
             throw DeviceError("Could not convert the frame")
         }
+        return cgImage
+    }
+
+    @concurrent static func write(_ image: CGImage, to url: URL, format: SnapFormat) async throws {
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, format.type.identifier as CFString, 1, nil) else {
             throw DeviceError("Could not create \(url.lastPathComponent)")
         }
         let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.95]
-        CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw DeviceError("Could not write \(url.lastPathComponent)")
         }
+    }
+
+    /// JPEG bytes, scaled down so neither side exceeds `maxDimension` (0 keeps the size).
+    @concurrent static func jpeg(_ image: CGImage, maxDimension: Int, quality: Double = 0.9) async throws
+        -> (data: Data, width: Int, height: Int) {
+        var image = image
+        let longest = max(image.width, image.height)
+        if maxDimension > 0, longest > maxDimension {
+            let scale = Double(maxDimension) / Double(longest)
+            let width = Int((Double(image.width) * scale).rounded())
+            let height = Int((Double(image.height) * scale).rounded())
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+                throw DeviceError("Could not scale the frame")
+            }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let scaled = context.makeImage() else { throw DeviceError("Could not scale the frame") }
+            image = scaled
+        }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw DeviceError("Could not encode the frame")
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw DeviceError("Could not encode the frame") }
+        return (data as Data, image.width, image.height)
     }
 
     // MARK: Record
@@ -264,6 +316,12 @@ nonisolated extension CaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegat
 }
 
 nonisolated extension CaptureEngine: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        if let onRecordingStarted {
+            Task { @MainActor in onRecordingStarted(fileURL) }
+        }
+    }
+
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
         // AVFoundation reports a stop by request as an error with "finished successfully".
         let succeeded = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? (error == nil)

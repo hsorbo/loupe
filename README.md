@@ -37,10 +37,16 @@ scope itself.
   | Color / Gray | Color or black and white |
   | Flip | Horizontal and vertical |
   | Bitrate | Camera stream bitrate |
+  | Agents | MCP server switch, address and Claude Code setup command |
 
 - **Read from the camera.** On connect, Loupe shows every setting's real value,
   not just the last value it wrote. Changing settings never interrupts the live
   video.
+
+- **Agent access over MCP.** An optional built-in
+  [Model Context Protocol](https://modelcontextprotocol.io) server lets AI
+  agents on this Mac look through the microscope and adjust it, while you watch
+  in Loupe. See [Agents](#agents-mcp).
 
 Captures go to `~/Pictures/Loupe` by default.
 
@@ -92,6 +98,49 @@ The first launch asks for camera permission. The app is ad-hoc signed,
 unsandboxed and without hardened runtime, which is fine for local use but not
 for distribution.
 
+## Agents (MCP)
+
+Turn on **MCP Server** in the sidebar's Agents group. Loupe then serves MCP
+over Streamable HTTP at `http://127.0.0.1:7710/mcp`. To add it to Claude Code,
+use the group's copy button, or run:
+
+```sh
+claude mcp add --transport http loupe http://127.0.0.1:7710/mcp
+```
+
+Other MCP clients take the same URL. Agents work through the running app, so
+they share its live stream, and the window follows everything they change. A
+notice in the viewer shows each change.
+
+| Tool | Operation |
+|---|---|
+| `get_status` | Connection, camera identity, live resolution and frame rate, resolutions, recording state |
+| `get_controls` | Every setting read from the camera, with ranges, defaults and value labels |
+| `set_controls` | Change settings in order, each confirmed by readback; the batch is validated first |
+| `reset_controls` | Camera defaults for direct controls, ToupTek's Defaults values for the rest |
+| `capture_image` | The next live frame as a JPEG for the agent to look at, scaled to 1568 px by default; optionally saved at full resolution |
+| `autofocus_once` | One Push AF, waiting until focus settles |
+| `reset_focus` | Back to the C-mount position |
+| `set_resolution` | Change the live and capture resolution |
+| `start_recording`, `stop_recording` | Record video, optionally for a set duration |
+
+**Security.** The server is off by default and listens only on the loopback
+interface. It refuses requests from web pages: any request with an `Origin`
+header, or a `Host` other than `127.0.0.1` or `localhost`. There is no
+authentication, so while it is on, any program on this Mac can see through
+the camera and change its settings, without macOS's camera permission. Turn it
+off when you are not using it.
+
+To use another port:
+
+```sh
+defaults write com.github.hsorbo.loupe mcp.port 7711
+```
+
+[touptek-mcp](https://github.com/hsorbo/touptek-bridge) is the standalone
+alternative. It works without Loupe and also on Linux, but on macOS it cannot
+capture while Loupe has the camera.
+
 ## How it works
 
 Everything is Swift, using only Apple frameworks.
@@ -99,6 +148,8 @@ Everything is Swift, using only Apple frameworks.
 - **Video, snap and recording** use AVFoundation (`Loupe/Camera/`). The camera
   stays locked for configuration while streaming. Otherwise macOS drops it to
   1080p when recording starts.
+- **MCP** is a small HTTP/1.1 server on Network.framework (`Loupe/MCP/`). Its
+  tools call the same model as the window.
 - **Controls** are USB class requests on the camera's control pipe, sent with
   Apple's IOUSBHost framework (`Loupe/Device/`). macOS's own UVC driver keeps
   the video interface, so the two coexist.

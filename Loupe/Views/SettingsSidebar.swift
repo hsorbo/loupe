@@ -139,6 +139,8 @@ struct SettingsSidebar: View {
                 }
                 .disabled(model.microscope == nil)
             }
+
+            AgentGroup()
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -155,6 +157,64 @@ private struct DefaultsButton: View {
             Button("Defaults", action: action)
                 .controlSize(.small)
                 .disabled(!model.hasControls)
+        }
+    }
+}
+
+/// The MCP server switch, with what an agent client needs to connect.
+private struct AgentGroup: View {
+    @Environment(MCPServer.self) private var mcp
+
+    var body: some View {
+        @Bindable var mcp = mcp
+        InspectorGroup("Agents", systemImage: "sparkles") {
+            Toggle("MCP Server", isOn: $mcp.isEnabled)
+                .toggleStyle(.switch)
+            if mcp.isEnabled {
+                LabeledContent("Status") {
+                    Label(statusText, systemImage: statusIcon)
+                        .foregroundStyle(mcp.status == .listening ? Color.secondary : Color.orange)
+                }
+                LabeledContent("URL") {
+                    Text(mcp.endpoint)
+                        .textSelection(.enabled)
+                        .monospaced()
+                        .font(.caption)
+                }
+                if let last = mcp.lastRequest {
+                    LabeledContent("Last Request") {
+                        Text(last, format: .relative(presentation: .named))
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Copy Claude Code Command", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(mcp.addCommand, forType: .string)
+                    }
+                    .controlSize(.small)
+                }
+            }
+            Text("Lets AI agents on this Mac see through the microscope and change its settings. Only programs on this Mac can connect.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var statusText: String {
+        switch mcp.status {
+        case .off: "Off"
+        case .starting: "Starting"
+        case .listening: mcp.clientName.map { "Listening · \($0)" } ?? "Listening"
+        case .failed(let message): message
+        }
+    }
+
+    private var statusIcon: String {
+        switch mcp.status {
+        case .listening: "dot.radiowaves.left.and.right"
+        case .failed: "exclamationmark.triangle"
+        default: "circle.dotted"
         }
     }
 }
